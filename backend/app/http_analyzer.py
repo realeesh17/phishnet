@@ -20,6 +20,10 @@ MAX_HEADER_LINE_BYTES = 8192
 READ_CHUNK_SIZE = 16_384
 
 
+class HTTPResponseError(Exception):
+    """Raised when an HTTP response is malformed or exceeds protocol limits."""
+
+
 class _PageParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -67,7 +71,7 @@ def _read_response(
 
     while separator not in header_buffer:
         if len(header_buffer) >= MAX_HEADER_BYTES:
-            raise ValueError("HTTP response headers exceed the permitted size.")
+            raise HTTPResponseError("HTTP response headers exceed the permitted size.")
 
         chunk = _receive(
             connection,
@@ -75,7 +79,7 @@ def _read_response(
             min(4096, MAX_HEADER_BYTES - len(header_buffer)),
         )
         if not chunk:
-            raise ValueError("The remote server returned incomplete HTTP headers.")
+            raise HTTPResponseError("The remote server returned incomplete HTTP headers.")
 
         header_buffer.extend(chunk)
 
@@ -85,20 +89,20 @@ def _read_response(
 
     lines = raw_headers.split(b"\r\n")
     if not lines or len(lines[0]) > MAX_HEADER_LINE_BYTES:
-        raise ValueError("Invalid HTTP response status line.")
+        raise HTTPResponseError("Invalid HTTP response status line.")
 
     status_line = lines[0].decode("latin-1", "replace")
     parts = status_line.split(" ", 2)
     status_code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
 
     if len(lines) - 1 > MAX_HEADER_COUNT:
-        raise ValueError("HTTP response contains too many headers.")
+        raise HTTPResponseError("HTTP response contains too many headers.")
 
     headers: dict[str, str] = {}
 
     for line in lines[1:]:
         if len(line) > MAX_HEADER_LINE_BYTES:
-            raise ValueError("An HTTP response header exceeds the permitted size.")
+            raise HTTPResponseError("An HTTP response header exceeds the permitted size.")
 
         name, separator, value = line.decode("latin-1", "replace").partition(":")
         if separator and name:

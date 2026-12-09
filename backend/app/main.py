@@ -19,7 +19,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .dns_intelligence import collect_dns
 from .domain_intelligence import lookup_domain
 from .features import UrlFeatures, extract_features, parse_http_url, score_url
-from .http_analyzer import analyze_http
+from .http_analyzer import HTTPResponseError, analyze_http
 from .ip_intelligence import collect_ip_intelligence
 from .phishing_analyzer import build_phishing_analysis
 from .report_builder import build_intelligence_report
@@ -39,6 +39,7 @@ logger = structlog.get_logger("phishnet.api")
 
 # Dedicated, bounded capacity for potentially slow HTTP analysis.
 _HTTP_WORKER_LIMIT = 4
+_HTTP_LOOKUP_TIMEOUT_SECONDS = 5
 _HTTP_EXECUTOR = ThreadPoolExecutor(
     max_workers=_HTTP_WORKER_LIMIT,
     thread_name_prefix="phishnet-http",
@@ -415,8 +416,18 @@ async def _safe_http_lookup(parsed: Any) -> Any:
     try:
         return await asyncio.wait_for(
             asyncio.wrap_future(worker_future),
-            timeout=5,
+            timeout=_HTTP_LOOKUP_TIMEOUT_SECONDS,
         )
+    except HTTPResponseError as exc:
+        logger.warning(
+            "http_analysis_invalid_response",
+            error_type=type(exc).__name__,
+        )
+        return {
+            "status": "unavailable",
+            "source": "PhishNet HTTP analysis",
+            "error": "The remote server returned an invalid HTTP response.",
+        }
     except ValueError as exc:
         return {
             "status": "blocked",
