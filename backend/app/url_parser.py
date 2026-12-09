@@ -83,12 +83,32 @@ def _is_ip(hostname: str) -> bool:
         return False
 
 
+# Special-purpose destinations that must never be reached by URL analysis.
+_BLOCKED_IP_NETWORKS = (
+    ipaddress.ip_network("168.63.129.16/32"),
+    ipaddress.ip_network("64:ff9b::/96"),
+)
+
+
 def is_public_address(value: str) -> bool:
     try:
         address = ipaddress.ip_address(value)
     except ValueError:
         return False
-    return address.is_global
+
+    if not address.is_global:
+        return False
+
+    # Reject explicitly blocked infrastructure and translation ranges.
+    if any(address in network for network in _BLOCKED_IP_NETWORKS):
+        return False
+
+    # Do not allow IPv4-mapped IPv6 addresses to bypass IPv4 policy.
+    mapped_address = getattr(address, "ipv4_mapped", None)
+    if mapped_address is not None:
+        return is_public_address(str(mapped_address))
+
+    return True
 
 
 def _validate_hostname(hostname: str) -> None:
