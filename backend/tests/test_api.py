@@ -2,9 +2,13 @@ from fastapi.testclient import TestClient
 from limits import parse
 
 from app.main import app, threat_intel
-from app.security import ConcurrencyLimiter, SecuritySettings, client_ip
+from app.security import (
+    ConcurrencyLimiter,
+    SecurityControls,
+    SecuritySettings,
+    client_ip,
+)
 from app.threat_intel import ProviderResult
-
 
 client = TestClient(app)
 
@@ -190,6 +194,75 @@ def test_forwarded_for_uses_trusted_proxy_chain() -> None:
         "headers": [(b"x-forwarded-for", b"198.51.100.20, 10.0.0.4")],
     }
     assert client_ip(scope, ("10.0.0.0/8",)) == "198.51.100.20"
+
+
+def test_azure_platform_client_ip_is_used_only_for_azure_asgi_scopes() -> None:
+    scope = {
+        "client": None,
+        "azure_functions.function_name": "http_app_func",
+        "headers": [(b"client-ip", b"198.51.100.20:443")],
+    }
+
+    assert client_ip(scope, ()) == "198.51.100.20"
+
+    untrusted_scope = {
+        "client": None,
+        "headers": [(b"client-ip", b"203.0.113.40")],
+    }
+    assert client_ip(untrusted_scope, ()) == "unknown"
+
+
+def test_azure_platform_client_ip_normalizes_bracketed_ipv6() -> None:
+    scope = {
+        "client": None,
+        "azure_functions.function_name": "http_app_func",
+        "headers": [(b"client-ip", b"[2001:db8::20]:443")],
+    }
+
+    assert client_ip(scope, ()) == "2001:db8::20"
+
+
+def test_invalid_azure_platform_client_ip_falls_back_to_unknown() -> None:
+    scope = {
+        "client": None,
+        "azure_functions.function_name": "http_app_func",
+        "headers": [(b"client-ip", b"198.51.100.20:not-a-port")],
+    }
+
+    assert client_ip(scope, ()) == "unknown"
+
+
+def test_forged_x_forwarded_for_does_not_override_platform_client_ip() -> None:
+    scope = {
+        "client": None,
+        "azure_functions.function_name": "http_app_func",
+        "headers": [
+            (b"client-ip", b"198.51.100.20"),
+            (b"x-forwarded-for", b"203.0.113.40"),
+        ],
+    }
+
+    assert client_ip(scope, ()) == "198.51.100.20"
+
+
+def test_azure_clients_receive_independent_rate_limit_buckets() -> None:
+    settings = SecuritySettings.from_env({"PHISHNET_RATE_LIMIT": "1/minute"})
+    controls = SecurityControls(settings)
+    client_a = {
+        "client": None,
+        "azure_functions.function_name": "http_app_func",
+        "headers": [(b"client-ip", b"198.51.100.20")],
+    }
+    client_b = {
+        "client": None,
+        "azure_functions.function_name": "http_app_func",
+        "headers": [(b"client-ip", b"198.51.100.21")],
+    }
+
+    assert controls.allow_request(client_ip(client_a, ())) is True
+    assert controls.allow_request(client_ip(client_b, ())) is True
+    assert controls.allow_request(client_ip(client_a, ())) is False
+    assert controls.allow_request(client_ip(client_b, ())) is False
 
 
 def test_cors_and_security_headers_are_restricted() -> None:

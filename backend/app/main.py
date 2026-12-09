@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-import os
 import asyncio
+import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from typing import Any, Literal
 
@@ -10,22 +12,21 @@ import structlog
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .features import UrlFeatures, extract_features, parse_http_url, score_url
 from .dns_intelligence import collect_dns
 from .domain_intelligence import lookup_domain
+from .features import UrlFeatures, extract_features, parse_http_url, score_url
 from .http_analyzer import analyze_http
 from .ip_intelligence import collect_ip_intelligence
 from .phishing_analyzer import build_phishing_analysis
 from .report_builder import build_intelligence_report
 from .security import SecurityControls, SecurityMiddleware, SecuritySettings
+from .ssl_analyzer import analyze_ssl
 from .threat_intel import ThreatIntel
 from .url_parser import parse_url
-from .ssl_analyzer import analyze_ssl
-
 
 structlog.configure(
     processors=[
@@ -35,6 +36,15 @@ structlog.configure(
     ],
 )
 logger = structlog.get_logger("phishnet.api")
+
+# Dedicated, bounded capacity for potentially slow HTTP analysis.
+_HTTP_WORKER_LIMIT = 4
+_HTTP_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_HTTP_WORKER_LIMIT,
+    thread_name_prefix="phishnet-http",
+)
+_HTTP_WORKER_SLOTS = threading.BoundedSemaphore(_HTTP_WORKER_LIMIT)
+
 
 
 class ErrorCode(str, Enum):
@@ -311,7 +321,7 @@ async def analyze(request: AnalyzeRequest) -> AnalysisResponse:
     domain_info, dns_info, http_info = await asyncio.gather(
         _safe_lookup(lookup_domain, parsed),
         _safe_lookup(collect_dns, parsed),
-        _safe_lookup(analyze_http, parsed),
+        _safe_http_lookup(parsed),
     )
     addresses = dns_info.get("resolved_ip_addresses", [])
     ip_info = await _safe_lookup(collect_ip_intelligence, addresses)
@@ -372,6 +382,63 @@ async def _safe_lookup(function, *args: Any) -> Any:
     except Exception as exc:
         logger.warning("intelligence_provider_unavailable", provider=getattr(function, "__name__", "unknown"), error_type=type(exc).__name__)
         return {"status": "unavailable", "source": "PhishNet", "error": "Provider unavailable."}
+
+
+
+async def _safe_http_lookup(parsed: Any) -> Any:
+    if not _HTTP_WORKER_SLOTS.acquire(blocking=False):
+        return {
+            "status": "unavailable",
+            "source": "PhishNet HTTP analysis",
+            "error": "HTTP analysis capacity is temporarily exhausted.",
+        }
+
+    try:
+        worker_future = _HTTP_EXECUTOR.submit(analyze_http, parsed)
+    except Exception as exc:
+        _HTTP_WORKER_SLOTS.release()
+        logger.warning(
+            "http_analysis_submission_failed",
+            error_type=type(exc).__name__,
+        )
+        return {
+            "status": "unavailable",
+            "source": "PhishNet HTTP analysis",
+            "error": "HTTP analysis could not be started.",
+        }
+
+    # Release capacity only when the actual worker future completes.
+    worker_future.add_done_callback(
+        lambda _: _HTTP_WORKER_SLOTS.release()
+    )
+
+    try:
+        return await asyncio.wait_for(
+            asyncio.wrap_future(worker_future),
+            timeout=5,
+        )
+    except ValueError as exc:
+        return {
+            "status": "blocked",
+            "source": "PhishNet SSRF protection",
+            "error": str(exc),
+        }
+    except (asyncio.TimeoutError, TimeoutError):
+        return {
+            "status": "unavailable",
+            "source": "PhishNet HTTP analysis",
+            "error": "HTTP analysis timed out.",
+        }
+    except Exception as exc:
+        logger.warning(
+            "http_analysis_unavailable",
+            error_type=type(exc).__name__,
+        )
+        return {
+            "status": "unavailable",
+            "source": "PhishNet HTTP analysis",
+            "error": "HTTP analysis is temporarily unavailable.",
+        }
 
 
 def _indicators(
