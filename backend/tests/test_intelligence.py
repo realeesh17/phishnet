@@ -36,3 +36,34 @@ def test_analysis_returns_partial_intelligence_without_fabricating_scores(monkey
     assert payload["phishing"]["phishing_probability"] is None
     assert payload["phishing"]["model_confidence"] is None
     assert any(item["name"] == "Recently registered domain" for item in payload["phishing"]["findings"])
+
+
+def test_analysis_exposes_brand_impersonation_evidence(monkeypatch) -> None:
+    monkeypatch.setattr(main.threat_intel, "check", lambda _url: [ProviderResult("OpenPhish", "disabled", None)])
+    monkeypatch.setattr(main, "lookup_domain", lambda _parsed: {"status": "unavailable", "source": "RDAP"})
+    monkeypatch.setattr(
+        main,
+        "collect_dns",
+        lambda _parsed: {
+            "status": "available",
+            "records": {"A": ["93.184.216.34"]},
+            "resolved_ip_addresses": ["93.184.216.34"],
+            "source": "local resolver",
+        },
+    )
+    monkeypatch.setattr(main, "collect_ip_intelligence", lambda _addresses: [])
+    monkeypatch.setattr(main, "analyze_ssl", lambda _parsed, _addresses: {"status": "unavailable"})
+    monkeypatch.setattr(
+        main,
+        "analyze_http",
+        lambda _parsed: {"status": "available", "status_code": 200, "security_headers": {}, "redirect_count": 0},
+    )
+
+    response = client.post("/api/analyze", json={"url": "https://paypa1.com/login"})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["verdict"] == "low_concern"
+    assert payload["phishing"]["brand_matches"][0]["brand"] == "PayPal"
+    assert payload["phishing"]["brand_matches"][0]["technique"] == "typosquatting"
+    assert any(item["name"] == "Possible PayPal impersonation" for item in payload["phishing"]["findings"])
