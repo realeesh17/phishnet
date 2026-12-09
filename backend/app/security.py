@@ -13,7 +13,6 @@ from limits.storage import MemoryStorage, RedisStorage
 from limits.strategies import MovingWindowRateLimiter
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-
 logger = logging.getLogger("phishnet.security")
 
 
@@ -138,12 +137,64 @@ def _ip_address(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | N
         return None
 
 
-def _trusted(address: ipaddress.IPv4Address | ipaddress.IPv6Address, cidrs: tuple[str, ...]) -> bool:
+def _platform_ip_address(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    candidate = value.strip()
+    if not candidate:
+        return None
+
+    address = _ip_address(candidate)
+    if address is not None:
+        return address
+
+    if candidate.startswith("["):
+        closing = candidate.find("]")
+        if closing <= 1:
+            return None
+        suffix = candidate[closing + 1 :]
+        if suffix and (not suffix.startswith(":" ) or not suffix[1:].isdigit()):
+            return None
+        if suffix and not 0 <= int(suffix[1:]) <= 65_535:
+            return None
+        return _ip_address(candidate[1:closing])
+
+    if candidate.count(":") == 1:
+        host, port = candidate.rsplit(":", 1)
+        if port.isdigit() and 0 <= int(port) <= 65_535:
+            return _ip_address(host)
+    return None
+
+
+def _trusted(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    cidrs: tuple[str, ...],
+) -> bool:
     return any(address in ipaddress.ip_network(network, strict=False) for network in cidrs)
 
 
 def client_ip(scope: Scope, trusted_proxy_cidrs: tuple[str, ...]) -> str:
-    peer_host = (scope.get("client") or ("unknown", 0))[0]
+    if scope.get("client") is None:
+        # Azure Functions' ASGI adapter deliberately leaves ``client`` empty.
+        # The adapter extension key is the trust boundary: arbitrary ASGI
+        # callers must not be able to select a bucket with a client-ip header.
+        if "azure_functions.function_name" in scope:
+            platform_header = next(
+                (
+                    value.decode("latin-1")
+                    for name, value in scope.get("headers", [])
+                    if name.lower() == b"client-ip"
+                ),
+                None,
+            )
+            platform_address = (
+                _platform_ip_address(platform_header)
+                if platform_header is not None
+                else None
+            )
+            if platform_address is not None:
+                return str(platform_address)
+        return "unknown"
+
+    peer_host = scope["client"][0]
     peer_address = _ip_address(peer_host)
     if peer_address is None or not _trusted(peer_address, trusted_proxy_cidrs):
         return str(peer_address) if peer_address is not None else peer_host
